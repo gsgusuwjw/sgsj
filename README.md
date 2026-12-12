@@ -1,2 +1,0 @@
-# sgsj
-nwk

@@ -1,0 +1,460 @@
+name: Build Acellus Helper APK v2
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      # ---------- Create project files ----------
+      - name: Create settings.gradle
+        run: |
+          cat > settings.gradle << 'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AnswerApp"
+          include ':app'
+          EOF
+
+      - name: Create root build.gradle
+        run: |
+          cat > build.gradle << 'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+      - name: Create app folder structure
+        run: mkdir -p app/src/main/java/com/example/AnswerApp
+
+      - name: Create app/build.gradle
+        run: |
+          cat > app/build.gradle << 'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.example.AnswerApp'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.example.AnswerApp"
+                  minSdk 24
+                  targetSdk 33
+                  versionCode 2
+                  versionName "2.0"
+                  buildConfigField "String", "API_KEY", "\"${project.findProperty('apiKey') ?: ''}\""
+              }
+
+              buildFeatures {
+                  buildConfig true
+              }
+          }
+
+          dependencies {
+              implementation 'com.google.mlkit:text-recognition:16.0.0'
+          }
+          EOF
+
+      - name: Create AndroidManifest.xml
+        run: |
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <application
+                  android:label="Acellus Helper"
+                  android:icon="@android:drawable/ic_menu_manage">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".OverlayService" android:exported="false" />
+              </application>
+          </manifest>
+          EOF
+
+      - name: Create MainActivity.java
+        run: |
+          cat > app/src/main/java/com/example/AnswerApp/MainActivity.java << 'EOF'
+          package com.example.AnswerApp;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              private static final int REQ_PROJ = 1;
+              private MediaProjectionManager mpm;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                  startEverything();
+              }
+
+              private void startEverything() {
+                  // Step 1: floating overlay permission
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Allow 'Display over other apps', then reopen Acellus Helper", Toast.LENGTH_LONG).show();
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getPackageName())));
+                      return;
+                  }
+                  // Step 2: screen capture permission
+                  startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJ);
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_PROJ && resultCode == RESULT_OK) {
+                      Intent svc = new Intent(this, OverlayService.class);
+                      svc.putExtra("code", resultCode);
+                      svc.putExtra("data", data);
+                      startForegroundService(svc);
+                      Toast.makeText(this, "Helper is running! Tap the ? bubble over any question.", Toast.LENGTH_LONG).show();
+                      finish();
+                  }
+              }
+          }
+          EOF
+
+      - name: Create OverlayService.java
+        run: |
+          cat > app/src/main/java/com/example/AnswerApp/OverlayService.java << 'EOF'
+          package com.example.AnswerApp;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.graphics.Bitmap;
+          import android.graphics.PixelFormat;
+          import android.hardware.display.DisplayManager;
+          import android.media.Image;
+          import android.media.ImageReader;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import androidx.annotation.NonNull;
+
+          import com.google.mlkit.vision.common.InputImage;
+          import com.google.mlkit.vision.text.TextRecognition;
+          import com.google.mlkit.vision.text.TextRecognizer;
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
+
+          import org.json.JSONObject;
+
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Scanner;
+          import java.util.concurrent.Executors;
+
+          public class OverlayService extends Service {
+
+              private MediaProjection projection;
+              private android.hardware.display.VirtualDisplay virtualDisplay;
+              private ImageReader imageReader;
+              private WindowManager wm;
+              private TextRecognizer ocr;
+              private boolean busy = false;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final java.util.concurrent.ExecutorService net = Executors.newSingleThreadExecutor();
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  ocr = TextRecognition.getClient(TextRecognizerOptions.BASE_OPTIONS);
+
+                  NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                  NotificationChannel ch = new NotificationChannel("helper", "Helper", NotificationManager.IMPORTANCE_LOW);
+                  nm.createNotificationChannel(ch);
+                  Notification notif = new Notification.Builder(this, "helper")
+                          .setContentTitle("Acellus Helper running")
+                          .setContentText("Tap the ? bubble on any question.")
+                          .setSmallIcon(android.R.drawable.ic_menu_view)
+                          .build();
+                  startForeground(1, notif);
+
+                  addBubbleButton();
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent != null && projection == null) {
+                      MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                      projection = mpm.getMediaProjection(intent.getIntExtra("code", 0),
+                              (Intent) intent.getParcelableExtra("data"));
+                      setUpCapture();
+                  }
+                  return START_STICKY;
+              }
+
+              private void setUpCapture() {
+                  android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+                  wm.getDefaultDisplay().getRealMetrics(dm);
+                  imageReader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2);
+                  virtualDisplay = projection.createVirtualDisplay("cap", dm.widthPixels, dm.heightPixels,
+                          dm.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                          imageReader.getSurface(), null, null);
+              }
+
+              // ---------- Floating "?" bubble (draggable, tap = answer) ----------
+              private void addBubbleButton() {
+                  final Button b = new Button(this);
+                  b.setText("?");
+                  b.setTextSize(20);
+
+                  final WindowManager.LayoutParams lp = overlayParams();
+                  lp.gravity = Gravity.TOP | Gravity.START;
+                  lp.x = 30;
+                  lp.y = 400;
+
+                  b.setOnTouchListener(new View.OnTouchListener() {
+                      int startX, startY; float downRX, downRY; boolean moved;
+
+                      @Override
+                      public boolean onTouch(View v, MotionEvent e) {
+                          switch (e.getAction()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  downRX = e.getRawX(); downRY = e.getRawY();
+                                  startX = lp.x; startY = lp.y; moved = false;
+                                  return true;
+                              case MotionEvent.ACTION_MOVE:
+                                  int dx = (int) (e.getRawX() - downRX);
+                                  int dy = (int) (e.getRawY() - downRY);
+                                  if (Math.abs(dx) > 10 || Math.abs(dy) > 10) moved = true;
+                                  if (moved) {
+                                      lp.x = startX + dx;
+                                      lp.y = startY + dy;
+                                      wm.updateViewLayout(b, lp);
+                                  }
+                                  return true;
+                              case MotionEvent.ACTION_UP:
+                                  if (!moved) captureAndAnswer();
+                                  return true;
+                          }
+                          return false;
+                      }
+                  });
+
+                  main.post(() -> wm.addView(b, lp));
+              }
+
+              private WindowManager.LayoutParams overlayParams() {
+                  WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          android.os.Build.VERSION.SDK_INT >= 26
+                                  ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                                  : WindowManager.LayoutParams.TYPE_PHONE,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                          PixelFormat.TRANSLUCENT);
+                  return lp;
+              }
+
+              // ---------- Capture screen, OCR it, ask AI ----------
+              private void captureAndAnswer() {
+                  if (busy || projection == null) return;
+                  busy = true;
+                  toast("Reading question...");
+
+                  net.execute(() -> {
+                      try {
+                          // Force a fresh frame, then grab it
+                          Bitmap bmp = null;
+                          android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+                          wm.getDefaultDisplay().getRealMetrics(dm);
+                          for (int i = 0; i < 12 && bmp == null; i++) {
+                              try { virtualDisplay.resize(dm.widthPixels, dm.heightPixels, dm.densityDpi); } catch (Exception ignored) {}
+                              Thread.sleep(150);
+                              Image img = imageReader.acquireLatestImage();
+                              if (img != null && img.getPlanes().length > 0) {
+                                  Image.Plane p = img.getPlanes()[0];
+                                  java.nio.ByteBuffer buf = p.getBuffer();
+                                  int pixelStride = p.getPixelStride();
+                                  int rowStride = p.getRowStride();
+                                  int rowPadding = rowStride - pixelStride * img.getWidth();
+                                  int bmpW = img.getWidth() + rowPadding / pixelStride;
+                                  Bitmap raw = Bitmap.createBitmap(bmpW, img.getHeight(), Bitmap.Config.ARGB_8888);
+                                  raw.copyPixelsFromBuffer(buf);
+                                  int w = img.getWidth();
+                                  img.close();
+                                  bmp = Bitmap.createBitmap(raw, 0, 0, w, raw.getHeight());
+                              }
+                          }
+                          if (bmp == null) {
+                              busy = false;
+                              toast("Capture failed, try again");
+                              return;
+                          }
+                          final Bitmap fb = bmp;
+                          ocr.process(InputImage.fromBitmap(fb, 0))
+                                  .addOnSuccessListener(t -> {
+                                      String text = t.getText();
+                                      if (text.trim().isEmpty()) {
+                                          busy = false;
+                                          toast("No text found");
+                                      } else {
+                                          answerFromAI(text);
+                                      }
+                                  })
+                                  .addOnFailureListener(e2 -> {
+                                      busy = false;
+                                      toast("OCR failed");
+                                  });
+                      } catch (Exception e) {
+                          busy = false;
+                          toast("Error: " + e.getMessage());
+                      }
+                  });
+              }
+
+              private void answerFromAI(String screenText) {
+                  toast("Thinking...");
+                  net.execute(() -> {
+                      try {
+                          JSONObject body = new JSONObject()
+                                  .put("model", "gpt-4o-mini")
+                                  .put("temperature", 0)
+                                  .put("messages", new org.json.JSONArray()
+                                          .put(new JSONObject()
+                                                  .put("role", "system")
+                                                  .put("content", "You see OCR text from a student's school app screen containing a multiple choice question. " +
+                                                          "Identify the question and its answer choices. Reply with ONLY the correct choice in the format: 'LETTER) short answer text'. " +
+                                                          "If you are not fairly sure, start your reply with '~' followed by your best guess. Keep it under 15 words."))
+                                          .put(new JSONObject()
+                                                  .put("role", "user")
+                                                  .put("content", screenText)));
+
+                          java.net.URL url = new java.net.URL("https://api.openai.com/v1/chat/completions");
+                          java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
+                          conn.setRequestMethod("POST");
+                          conn.setRequestProperty("Content-Type", "application/json");
+                          conn.setRequestProperty("Authorization", "Bearer " + BuildConfig.API_KEY);
+                          conn.setDoOutput(true);
+                          conn.setConnectTimeout(15000);
+                          conn.setReadTimeout(30000);
+
+                          try (OutputStream os = conn.getOutputStream()) {
+                              os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                          }
+
+                          InputStream is = conn.getResponseCode() < 400 ? conn.getInputStream() : conn.getErrorStream();
+                          Scanner sc = new Scanner(is).useDelimiter("\\A");
+                          String resp = sc.hasNext() ? sc.next() : "{}";
+
+                          String answer = new JSONObject(resp)
+                                  .getJSONArray("choices")
+                                  .getJSONObject(0)
+                                  .getJSONObject("message")
+                                  .getString("content");
+
+                          showAnswerBubble(answer.trim());
+                      } catch (Exception e) {
+                          showAnswerBubble("Error: " + e.getMessage());
+                      }
+                  });
+              }
+
+              // ---------- Answer bubble (tap to dismiss) ----------
+              private void showAnswerBubble(String text) {
+                  main.post(() -> {
+                      String t = (text.startsWith("~") ? "?" + text : text);
+                      TextView tv = new TextView(OverlayService.this);
+                      tv.setText(t);
+                      tv.setTextSize(15);
+                      tv.setTextColor(0xFFFFFFFF);
+                      tv.setBackgroundColor(0xEE1B2631);
+                      tv.setPadding(40, 30, 40, 30);
+                      tv.setMaxWidth(800);
+
+                      WindowManager.LayoutParams lp = overlayParams();
+                      lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                      lp.y = 200;
+
+                      tv.setOnClickListener(v -> wm.removeView(tv));
+                      wm.addView(tv, lp);
+                      busy = false;
+                  });
+              }
+
+              private void toast(String msg) {
+                  main.post(() -> Toast.makeText(OverlayService.this, msg, Toast.LENGTH_SHORT).show());
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (virtualDisplay != null) virtualDisplay.release();
+                  if (projection != null) projection.stop();
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          EOF
+
+      # ---------- Build ----------
+      - name: Build debug APK
+        run: gradle assembleDebug -PapiKey="${{ secrets.OPENAI_API_KEY }}"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: acellus-helper-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
